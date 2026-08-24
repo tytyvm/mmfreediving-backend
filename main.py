@@ -18,16 +18,14 @@ Environment variables (set in Render):
   ANTHROPIC_API_KEY  (required)  your Anthropic API key
   CLAUDE_MODEL       (optional)  default claude-haiku-4-5-20251001
   ALLOWED_ORIGIN     (optional)  default https://mmfreediving.com
-  SMTP_USER          (for email) your Gmail address (mmfreediving@gmail.com)
-  SMTP_PASS          (for email) a Gmail *App Password* (not your login password)
-  OWNER_EMAIL        (optional)  where lead notifications go (default = SMTP_USER)
+  BREVO_API_KEY      (required)  your Brevo transactional email API key
+  SENDER_EMAIL       (required)  verified sender email address in Brevo
+  OWNER_EMAIL        (optional)  where lead notifications go (default = SENDER_EMAIL)
   AUTO_SEND          (optional)  "true" to auto-send AI replies (default "false")
 """
 
 import os
-import ssl
-import smtplib
-from email.message import EmailMessage
+import httpx
 from collections import defaultdict, deque
 
 from fastapi import FastAPI
@@ -37,9 +35,9 @@ import anthropic
 
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-4-5-20251001")
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "https://mmfreediving.com")
-SMTP_USER = os.environ.get("SMTP_USER", "")
-SMTP_PASS = os.environ.get("SMTP_PASS", "")
-OWNER_EMAIL = os.environ.get("OWNER_EMAIL", "") or SMTP_USER
+BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "")
+SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "")
+OWNER_EMAIL = os.environ.get("OWNER_EMAIL", "") or SENDER_EMAIL
 
 client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from the environment
 
@@ -106,20 +104,35 @@ HISTORY = defaultdict(lambda: deque(maxlen=12))
 
 # ── Email helper ──
 def send_email(to, subject, body, reply_to=None):
-    if not (SMTP_USER and SMTP_PASS):
-        raise RuntimeError("SMTP not configured (SMTP_USER / SMTP_PASS missing)")
-    msg = EmailMessage()
-    msg["From"] = f"MM Freediving <{SMTP_USER}>"
-    msg["To"] = to
-    msg["Subject"] = subject
+    if not (BREVO_API_KEY and SENDER_EMAIL):
+        raise RuntimeError("Email not configured (BREVO_API_KEY / SENDER_EMAIL missing)")
+
+    payload = {
+        "sender": {"email": SENDER_EMAIL, "name": "MM Freediving"},
+        "to": [{"email": to}],
+        "subject": subject,
+        "textContent": body,
+    }
     if reply_to:
-        msg["Reply-To"] = reply_to
-    msg.set_content(body)
-    ctx = ssl.create_default_context()
-    with smtplib.SMTP("smtp.gmail.com", 587) as s:
-        s.starttls(context=ctx)
-        s.login(SMTP_USER, SMTP_PASS)
-        s.send_message(msg)
+        payload["replyTo"] = {"email": reply_to}
+
+    headers = {
+        "api-key": BREVO_API_KEY,
+        "content-type": "application/json",
+        "accept": "application/json",
+    }
+
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(
+                "https://api.brevo.com/v3/smtp/email",
+                json=payload,
+                headers=headers,
+            )
+            if not (200 <= resp.status_code < 300):
+                raise RuntimeError(f"Brevo API error: {resp.status_code} {resp.text}")
+    except httpx.RequestError as e:
+        raise RuntimeError(f"Email request failed: {e}")
 
 
 # ── Models ──
@@ -145,7 +158,7 @@ def health():
         "status": "ok",
         "service": "mmfreediving-backend",
         "model": MODEL,
-        "email_configured": bool(SMTP_USER and SMTP_PASS),
+        "email_configured": bool(BREVO_API_KEY and SENDER_EMAIL),
         "auto_send": auto_send_enabled(),
     }
 
